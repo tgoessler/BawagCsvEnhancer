@@ -63,7 +63,7 @@ Output uses semicolons, one header, and UTF-8 with BOM (`utf-8-sig`). Dates and 
 
 - **Cleaning:** normalize whitespace and backslashes, merge supplementary text into descriptions, and collapse consecutive periods only in `description`.
 - **Counterparties:** giro rules recognize IBAN/BIC, card, POS, and legacy formats; the first successful rule wins. Detected IBANs require a valid modulo-97 checksum; numeric credit card identifiers are exempt.
-- **Duplicates:** match by account plus giro reference or credit card identifier, keeping the first occurrence. The two identifier types are separate. Credit card rows labeled `Manipulationsentgelt` are matched separately from other card rows, so a purchase and its fee can share an identifier without either being discarded. Rows without identifiers are all retained.
+- **Duplicates:** match by account plus giro reference or credit card identifier, keeping the first occurrence. The two identifier types are separate. Credit card rows labeled `Manipulationsentgelt` are matched separately from other card rows, so a purchase and its fee can share an identifier without either being discarded. Credit card settlement rows labeled `EINZUGSBETRAG` without an identifier are deduplicated only when the account, booking date, value date, amount, and currency all match. Other rows without identifiers are all retained.
 - **Sorting:** giro rows first, by reference descending; credit card rows next, by booking date newest first, including rows without identifiers. Equal sort keys retain input order.
 - **Logging:** only after a successful export, stderr reports the total removed, including zero: `Info: removed 0 duplicate transactions.`
 
@@ -71,7 +71,9 @@ Output uses semicolons, one header, and UTF-8 with BOM (`utf-8-sig`). Dates and 
 
 Input and output must be different files; a hard link or symbolic link to an input is not a valid output. Output is written to a temporary file and replaces the target only on success; failures preserve existing output and remove temporary files.
 
-Bank exports contain sensitive data. Use synthetic test fixtures and never commit real CSV files; `.gitignore` does not globally exclude them.
+Before replacing an existing output, the program saves the old contents in the same directory as `<name>_YYYYMMDD-HHMMSS<extension>` using local time, for example `Total_20261125-213000.csv`. If the name is already taken, it adds `_2`, `_3`, and so on before the extension. Use input patterns that match only original exports, not generated backups.
+
+Bank exports and their backups contain sensitive data. Use synthetic test fixtures and never commit real CSV files; `.gitignore` does not globally exclude them.
 
 ## License
 

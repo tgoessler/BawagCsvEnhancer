@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
 import re
 import sys
 import tempfile
 from collections.abc import Iterable, Iterator
-from datetime import date
+from datetime import date, datetime
 from glob import glob, has_magic
 from pathlib import Path
+from shutil import copyfileobj
 from typing import Literal, get_args
 
 
@@ -287,8 +289,8 @@ def parse_input_file(
 def deduplicate_rows(
     rows: Iterable[dict[str, str]],
 ) -> Iterator[dict[str, str]]:
-    """Deduplicate by bank reference or card identifier, retaining unidentified rows."""
-    seen_transactions: set[tuple[str, str, str]] = set()
+    """Deduplicate by bank reference, card identifier, or card settlement details."""
+    seen_transactions: set[tuple[str, ...]] = set()
 
     for row in rows:
         # Separate identifier namespaces prevent giro/card number collisions.
@@ -302,8 +304,13 @@ def deduplicate_rows(
                 else "credit_card"
             )
             transaction_key = (row["account"], kind, row["counterparty_iban"])
+        elif not row["transaction_type"] and row["description"] == "EINZUGSBETRAG":
+            transaction_key = (
+                row["account"], "credit_card_settlement", row["booking_date"],
+                row["value_date"], row["amount"], row["currency"],
+            )
         else:
-            # Identical-looking rows without an identifier may be distinct payments.
+            # Other identical-looking rows without an identifier may be distinct payments.
             yield row
             continue
         if transaction_key in seen_transactions:
@@ -328,8 +335,42 @@ def sort_rows_by_reference(
     return sorted(rows, key=sort_key, reverse=True)
 
 
+def backup_existing_output(output_path: Path) -> Path | None:
+    """Save the previous output under an unused timestamped name."""
+    try:
+        source = output_path.open("rb")
+    except FileNotFoundError:
+        return None
+
+    backup_path: Path | None = None
+    try:
+        with source:
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            index = 1
+            while True:
+                serial = f"_{index}" if index > 1 else ""
+                candidate = output_path.with_name(
+                    f"{output_path.stem}_{timestamp}{serial}{output_path.suffix}"
+                )
+                try:
+                    # Reserve the name without overwriting anything or widening access.
+                    backup = open(candidate, "xb", opener=lambda path, flags: os.open(path, flags, 0o600))
+                except FileExistsError:
+                    index += 1
+                    continue
+                backup_path = candidate
+                with backup:
+                    copyfileobj(source, backup)
+                break
+    except BaseException:
+        if backup_path is not None:
+            backup_path.unlink(missing_ok=True)
+        raise
+    return backup_path
+
+
 def write_output_file(rows: Iterable[dict[str, str]], output_path: Path) -> int:
-    """Atomically write parsed transaction rows to the output CSV file."""
+    """Back up the previous output and atomically publish the new CSV."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     row_count = 0
@@ -359,8 +400,14 @@ def write_output_file(rows: Iterable[dict[str, str]], output_path: Path) -> int:
                 writer.writerow(row)
                 row_count += 1
 
-        # Replace the target only after all rows are written and the file is closed.
-        temporary_path.replace(output_path)
+        # Keep the old file in place until the new file and its backup are complete.
+        backup_path = backup_existing_output(output_path)
+        try:
+            temporary_path.replace(output_path)
+        except OSError:
+            if backup_path is not None:
+                backup_path.unlink(missing_ok=True)
+            raise
     except BaseException:
         # Also remove partial output after interruptions such as Ctrl+C.
         if temporary_path is not None:

@@ -6,7 +6,9 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from pathlib import Path
+from typing import BinaryIO
 from unittest.mock import patch
 
 import enhancer
@@ -277,7 +279,7 @@ class FileProcessingTests(unittest.TestCase):
         card = output_row(
             account=ACCOUNT, counterparty_iban="123456789", amount="-2,00"
         )
-        unidentified = output_row(account=ACCOUNT, description="EINZUGSBETRAG")
+        unidentified = output_row(account=ACCOUNT, description="Unidentified payment")
 
         rows = list(enhancer.deduplicate_rows([
             bank, card, {**bank, "amount": "-9,00"}, {**card, "amount": "-8,00"},
@@ -285,6 +287,23 @@ class FileProcessingTests(unittest.TestCase):
         ]))
 
         self.assertEqual(rows, [bank, card, unidentified, unidentified])
+
+    def test_deduplicate_card_settlements_requires_all_details_to_match(self) -> None:
+        settlement = output_row(
+            account=ACCOUNT, description="EINZUGSBETRAG", booking_date="02.01.2025",
+            value_date="01.01.2025", amount="+12,34", currency="EUR",
+        )
+        distinct = [
+            {**settlement, "account": "AT987654321098765432"},
+            {**settlement, "booking_date": "03.01.2025"},
+            {**settlement, "value_date": "02.01.2025"},
+            {**settlement, "amount": "+12,35"},
+            {**settlement, "currency": "USD"},
+        ]
+
+        rows = list(enhancer.deduplicate_rows([settlement, *distinct, settlement, *distinct]))
+
+        self.assertEqual(rows, [settlement, *distinct])
 
     def test_parse_credit_card_rows_preserves_identifier_and_empty_fields(self) -> None:
         reference = "01234567890123456789012"
@@ -378,7 +397,7 @@ class FileProcessingTests(unittest.TestCase):
             )
         ])
 
-    def test_parse_files_combines_card_and_bank_rows_without_losing_unreferenced_rows(self) -> None:
+    def test_parse_files_removes_duplicate_settlements_but_keeps_other_unreferenced_rows(self) -> None:
         reference = "01234567890123456789012"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -401,11 +420,10 @@ class FileProcessingTests(unittest.TestCase):
                 self.assertEqual(reader.fieldnames, EXPECTED_OUTPUT_COLUMNS)
                 rows = list(reader)
 
-        self.assertEqual(count, 8)
-        self.assertEqual([row["reference"] for row in rows], ["123456789"] + [""] * 7)
+        self.assertEqual(count, 5)
+        self.assertEqual([row["reference"] for row in rows], ["123456789"] + [""] * 4)
         self.assertEqual([row["description"] for row in rows[1:]], [
-            "MANIPULATIONSENTGELT GBR", "MANIPULATIONSENTGELT GBR", "Example Shop",
-            "EINZUGSBETRAG", "EINZUGSBETRAG", "EINZUGSBETRAG", "EINZUGSBETRAG",
+            "MANIPULATIONSENTGELT GBR", "MANIPULATIONSENTGELT GBR", "Example Shop", "EINZUGSBETRAG",
         ])
         for row in rows[1:]:
             with self.subTest(description=row["description"]):
@@ -667,6 +685,7 @@ class FileProcessingTests(unittest.TestCase):
             with output.open("r", encoding="utf-8-sig", newline="") as output_file:
                 written_rows = list(csv.DictReader(output_file, delimiter=";"))
             self.assertEqual([row["description"] for row in written_rows], ["First", "Second"])
+            self.assertEqual(list(output.parent.iterdir()), [output])
 
     def test_write_output_file_preserves_existing_output_when_rows_fail(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -682,7 +701,7 @@ class FileProcessingTests(unittest.TestCase):
                 enhancer.write_output_file(failing_rows(), output)
 
             self.assertEqual(output.read_bytes(), b"existing output")
-            self.assertEqual(list(root.glob(".output.csv.*.tmp")), [])
+            self.assertEqual(list(root.iterdir()), [output])
 
     def test_write_output_file_handles_failure_before_temporary_file_exists(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -707,7 +726,25 @@ class FileProcessingTests(unittest.TestCase):
                     enhancer.write_output_file([output_row(description="New")], output)
 
             self.assertEqual(output.read_bytes(), b"existing output")
-            self.assertEqual(list(root.glob(".output.csv.*.tmp")), [])
+            self.assertEqual(list(root.iterdir()), [output])
+
+    def test_write_output_file_cleans_up_after_backup_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "output.csv"
+            original = b"existing output"
+            output.write_bytes(original)
+
+            def fail_copy(source: BinaryIO, backup: BinaryIO) -> None:
+                backup.write(source.read(1))
+                raise OSError("backup failed")
+
+            with patch("enhancer.copyfileobj", side_effect=fail_copy):
+                with self.assertRaisesRegex(OSError, "backup failed"):
+                    enhancer.write_output_file([], output)
+
+            self.assertEqual(output.read_bytes(), original)
+            self.assertEqual(list(root.iterdir()), [output])
 
     def test_write_output_file_cleans_up_after_keyboard_interrupt(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -724,22 +761,43 @@ class FileProcessingTests(unittest.TestCase):
             self.assertFalse(output.exists())
             self.assertEqual(list(root.glob(".output.csv.*.tmp")), [])
 
-    def test_write_output_file_replaces_output_with_bom_and_quoted_values(self) -> None:
+    def test_write_output_file_creates_timestamped_backup_and_replaces_output(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output.csv"
-            output.write_bytes(b"existing output")
+            original = b"\xef\xbb\xbfexisting output\r\n"
+            output.write_bytes(original)
             description = 'Invoice; "Example"\nSecond line'
 
-            self.assertEqual(
-                enhancer.write_output_file([output_row(description=description)], output),
-                1,
-            )
+            with patch("enhancer.datetime") as clock:
+                clock.now.return_value = datetime(2026, 11, 25, 21, 30, 0)
+                self.assertEqual(
+                    enhancer.write_output_file([output_row(description=description)], output),
+                    1,
+                )
 
+            backup = output.with_name("output_20261125-213000.csv")
+            self.assertEqual(backup.read_bytes(), original)
             self.assertTrue(output.read_bytes().startswith(b"\xef\xbb\xbf"))
             with output.open("r", encoding="utf-8-sig", newline="") as output_file:
                 reader = csv.DictReader(output_file, delimiter=";")
                 self.assertEqual(reader.fieldnames, EXPECTED_OUTPUT_COLUMNS)
                 self.assertEqual(list(reader), [output_row(description=description)])
+
+    def test_write_output_file_does_not_overwrite_backup_in_same_second(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "output.csv"
+            output.write_bytes(b"first output")
+
+            with patch("enhancer.datetime") as clock:
+                clock.now.return_value = datetime(2026, 11, 25, 21, 30, 0)
+                enhancer.write_output_file([output_row(description="Second")], output)
+                second = output.read_bytes()
+                enhancer.write_output_file([output_row(description="Third")], output)
+
+            self.assertEqual((root / "output_20261125-213000.csv").read_bytes(), b"first output")
+            self.assertEqual((root / "output_20261125-213000_2.csv").read_bytes(), second)
+            self.assertNotEqual(output.read_bytes(), second)
 
     def test_parse_files_sorts_transactions_by_reference(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -973,10 +1031,10 @@ class CliTests(unittest.TestCase):
                     original = transaction_line(reference=reference)
                 else:
                     original = f"{ACCOUNT};Example Shop|{reference};01.01.2025;02.01.2025;-1,00;EUR"
-                unreferenced = f"{ACCOUNT};EINZUGSBETRAG;01.01.2025;01.01.2025;+1,00;EUR"
+                settlement = f"{ACCOUNT};EINZUGSBETRAG;01.01.2025;01.01.2025;+1,00;EUR"
                 other_account = original.replace(ACCOUNT, "AT987654321098765432", 1)
-                first.write_text("\n".join([original, original, unreferenced]) + "\n", encoding="cp1252")
-                second.write_text("\n".join([original, other_account, unreferenced]) + "\n", encoding="cp1252")
+                first.write_text("\n".join([original, original, settlement]) + "\n", encoding="cp1252")
+                second.write_text("\n".join([original, other_account, settlement]) + "\n", encoding="cp1252")
                 stdout = io.StringIO()
                 stderr = io.StringIO()
 
@@ -986,14 +1044,12 @@ class CliTests(unittest.TestCase):
                     exit_code = enhancer.main()
 
                 self.assertEqual(exit_code, 0)
-                self.assertEqual(stderr.getvalue(), "Info: removed 2 duplicate transactions.\n")
-                self.assertIn("Success: wrote 4 transactions", stdout.getvalue())
+                self.assertEqual(stderr.getvalue(), "Info: removed 3 duplicate transactions.\n")
+                self.assertIn("Success: wrote 3 transactions", stdout.getvalue())
                 with output.open("r", encoding="utf-8-sig", newline="") as output_file:
                     rows = list(csv.DictReader(output_file, delimiter=";"))
-                self.assertEqual(len(rows), 4)
-                self.assertEqual(sum(
-                    not row["reference"] and not row["counterparty_iban"] for row in rows
-                ), 2)
+                self.assertEqual(len(rows), 3)
+                self.assertEqual(sum(row["description"] == "EINZUGSBETRAG" for row in rows), 1)
 
     def test_main_does_not_report_removed_duplicates_when_output_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
